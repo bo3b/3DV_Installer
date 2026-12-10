@@ -20,8 +20,12 @@ namespace Install3DV
 {
     internal class Installer
     {
+        // Use AppContext.BaseDirectory rather than Directory.GetCurrentDirectory() so launching via
+        // "Run as administrator" (which sets CWD to C:\Windows\System32) still finds sibling folders.
+        static string baseDir = AppContext.BaseDirectory;
+
         // These are extracted during build process, so no need for 7z here.
-        static string extracted3DFilesPath = Path.Combine(Directory.GetCurrentDirectory(), @"3DVisionDriver");
+        static string extracted3DFilesPath = Path.Combine(baseDir, @"3DVisionDriver");
 
         // Always prints, unlike Debug.WriteLine which is compiled out in Release.
         private static void Log(string format, params object?[] args)
@@ -52,6 +56,7 @@ namespace Install3DV
             Console.WriteLine("Install 3D Vision Driver on any driver after 425.31.");
             Console.WriteLine("Works on DCH drivers, and fixes Control Panel stalls.");
             Console.WriteLine();
+            Thread.Sleep(4000);
 
             if (!Is3DVisionDriverAvailable())
                 return Fail($"3D Vision Driver files not found at: {extracted3DFilesPath}\nMake sure the 3DVisionDriver folder is present next to this installer.");
@@ -62,10 +67,10 @@ namespace Install3DV
             (string Description, Action Step)[] steps =
             {
                 ("Installing USB emitter driver", InstallUsbEmitterDriver),
-                ("Fixing NVidia Control Panel stalls", FixControlPanelStalls),
                 ("Applying DCH fix for 3D Vision installer", FixDchDriverFor3dVision),
                 ("Patching 3D Vision driver version", Patch3DVDriverVersion),
                 ("Installing 3D Vision driver", Run3DVInstaller),
+                ("Fixing NVidia Control Panel stalls", FixControlPanelStalls),
                 ("Setting up 3D Vision parameters", Setup3DVParams),
                 ("Enabling 3D", Enable3D),
             };
@@ -87,7 +92,9 @@ namespace Install3DV
             Log("");
             Log("Installation complete — 3D Vision is enabled.");
             Log("");
-            Thread.Sleep(3000);
+            Log("No errors — now exiting.");
+            Log("");
+            Thread.Sleep(4000);
             return 0;
         }
 
@@ -176,7 +183,7 @@ namespace Install3DV
         // Requires admin privileges.
         public static void FixDchDriverFor3dVision()
         {
-            string sourceFilePath = Path.Combine(Directory.GetCurrentDirectory(), @"Extras\Resource.dat");
+            string sourceFilePath = Path.Combine(baseDir, @"Extras\Resource.dat");
             string destFilePath = @"C:\ProgramData\NVIDIA\Resource.dat";
 
             string nvidiaDirectory = Path.GetDirectoryName(destFilePath)!;
@@ -189,7 +196,7 @@ namespace Install3DV
         // currently installed NVidia video driver. Otherwise installer will fail.
         private static void Patch3DVDriverVersion()
         {
-            string _RcEditExe = Path.Combine(Directory.GetCurrentDirectory(), @"Extras\rcedit.exe");
+            string _RcEditExe = Path.Combine(baseDir, @"Extras\rcedit.exe");
             string[] _3DVisionDriverFiles = { "NvSCPAPI.dll", "NvSCPAPI64.dll" };
             string version = NVIDIA.DriverVersion.ToString();
             string str_version = "7.17.1" + version.Insert(1, ".");  // Bizarre formatting like 7.17.14.2531 for 425.31
@@ -217,7 +224,7 @@ namespace Install3DV
         {
             string _3dVisionSetupPath = Path.Combine(extracted3DFilesPath, @"setup.exe");
 
-            Log("Starting 3D Vision setup: {0}", _3dVisionSetupPath);
+            Log("Starting background 3D Vision setup: {0}", _3dVisionSetupPath);
 
             // Since this is an InstallShield app, we can pass the "/s" flag for a silent install.
             // This is what the full driver install does.  That leaves 3D installed, but disabled.
@@ -272,14 +279,15 @@ namespace Install3DV
                 return;
             }
 
-            // Plugin folder is the -d argument, quoted or bare depending on driver.
-            Match match = Regex.Match(imagePath, @"-d\s+(?:""(?<dir>[^""]+)""|(?<dir>\S+))");
-            if (!match.Success || !Directory.Exists(match.Groups["dir"].Value))
+            // Find the container's plugin folder from its service command line (either
+            // directly via -d, or via -arg <ExeDir>\arguments.txt on newer drivers).
+            // They changed to -arg in 600.x series drivers.
+            string? pluginDir = ResolveContainerPluginDir(imagePath);
+            if (pluginDir == null || !Directory.Exists(pluginDir))
             {
-                Log("No container plugin folder found in: {0}", imagePath);
+                Log("No container plugin folder found for: {0}", imagePath);
                 return;
             }
-            string pluginDir = match.Groups["dir"].Value;
 
             Log("Installing stereo pipe server into: {0}", pluginDir);
 
@@ -327,6 +335,88 @@ namespace Install3DV
             }
             Console.WriteLine();
             Log("Stereo pipe server did not start; control panel stalls will remain until reboot.");
+        }
+
+        // Extract the container's plugin directory from NVDisplay.ContainerLocalSystem's
+        // ImagePath. We can't hardcode a DriverStore path because the INF folder name
+        // carries a build-specific hash (e.g. nv_dispi.inf_amd64_6f3cfb7117944855, or
+        // OEM variants like nvlti.inf_amd64_...), so we follow the service's own ImagePath.
+        //
+        // Pre-600 DCH drivers pass "-d <dir>" inline on ImagePath:
+        //   C:\Windows\System32\DriverStore\...\NVDisplay.Container.exe -s ... -d C:\...\plugins\LocalSystem ...
+        //
+        // 600+ series drivers (NvContainer 1.48+) moved the flags into a response file:
+        //   ImagePath:     C:\Windows\System32\DriverStore\...\NVDisplay.Container.exe -arg <ExeDir>\arguments.txt
+        //   arguments.txt: -d
+        //                  <ExeDir>\plugins\LocalSystem
+        private static string? ResolveContainerPluginDir(string imagePath)
+        {
+            // Pull the executable path off the front of ImagePath so we know what folder
+            // "<ExeDir>" refers to. Windows stores ImagePath either quoted ("C:\...\NVDisplay.Container.exe" ...)
+            // or unquoted when there are no spaces (C:\Windows\System32\DriverStore\...\NVDisplay.Container.exe ...).
+            // The three branches match:
+            //   1. "quoted path"       -> ""(?<exe>[^""]+)""
+            //   2. unquoted ...foo.exe -> (?<exe>.+?\.exe)(?=\s|$)  (safe even if a folder name had spaces)
+            //   3. fallback first word -> (?<exe>\S+)
+            Match exeMatch = Regex.Match(imagePath, @"^\s*(?:""(?<exe>[^""]+)""|(?<exe>.+?\.exe)(?=\s|$)|(?<exe>\S+))", RegexOptions.IgnoreCase);
+            string? exeDir = exeMatch.Success
+                ? Path.GetDirectoryName(Environment.ExpandEnvironmentVariables(exeMatch.Groups["exe"].Value))
+                : null;
+
+            // Check ImagePath directly first (452.06 through 5xx drivers).
+            // NVDisplay.Container.exe accepts -d, /d, or --directory as aliases.
+            string? rawPluginDir = ExtractContainerOption(imagePath, "-d|/d|--directory");
+            if (rawPluginDir == null)
+            {
+                // Not inline on ImagePath — check for the 600+ "-arg <file>" indirection
+                // (NVDisplay.Container.exe accepts -arg, /arg, or --arguments).
+                string? rawArgFile = ExtractContainerOption(imagePath, "-arg|/arg|--arguments");
+                if (rawArgFile != null)
+                {
+                    string argFile = ExpandContainerPath(rawArgFile, exeDir);
+                    if (File.Exists(argFile))
+                    {
+                        Log("Reading container arguments from: {0}", argFile);
+                        rawPluginDir = ExtractContainerOption(File.ReadAllText(argFile), "-d|/d|--directory");
+                    }
+                    else
+                    {
+                        Log("Container arguments file not found: {0}", argFile);
+                    }
+                }
+            }
+
+            if (rawPluginDir == null)
+                return null;
+
+            return ExpandContainerPath(rawPluginDir, exeDir);
+        }
+
+        // Match a command-line option and its value across either a single-line ImagePath
+        // or a multi-line arguments.txt file (where the flag is on one line and its value
+        // is on the next):
+        //   (?:^|\s)                  - start of text or preceded by whitespace/newline, so "-d" won't match inside "--foo-d"
+        //   (?:{optionNamesPattern})  - the flag name/aliases (e.g. -d|/d|--directory)
+        //   \s+                       - spaces on a command line, OR \r\n between lines in arguments.txt
+        //   (?:""(?<val>[^""]+)""     - quoted path (handles spaces, e.g. "C:\Program Files\...")
+        //     |(?<val>\S+))           - or bare path token when unquoted (DriverStore paths and <ExeDir>\...)
+        private static string? ExtractContainerOption(string argsText, string optionNamesPattern)
+        {
+            Match match = Regex.Match(argsText, $@"(?:^|\s)(?:{optionNamesPattern})\s+(?:""(?<val>[^""]+)""|(?<val>\S+))", RegexOptions.IgnoreCase);
+            return match.Success ? match.Groups["val"].Value : null;
+        }
+
+        // NVDisplay.Container.exe supports bracketed folder tokens (like <ExeDir>) in
+        // addition to standard %ENV% variables, so expand both before touching the filesystem.
+        private static string ExpandContainerPath(string path, string? exeDir)
+        {
+            if (!string.IsNullOrEmpty(exeDir))
+                path = path.Replace("<ExeDir>", exeDir, StringComparison.OrdinalIgnoreCase);
+
+            path = path.Replace("<ProgramData>", Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), StringComparison.OrdinalIgnoreCase);
+            path = path.Replace("<ProgramFiles>", Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), StringComparison.OrdinalIgnoreCase);
+
+            return Environment.ExpandEnvironmentVariables(path);
         }
 
         // Elevated processes hold these privileges but disabled; ownership
