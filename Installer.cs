@@ -15,6 +15,8 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.RegularExpressions;
 using NvAPIWrapper;
+using NvAPIWrapper.DRS;
+using NvAPIWrapper.DRS.SettingValues;
 
 namespace Install3DV
 {
@@ -72,6 +74,7 @@ namespace Install3DV
                 ("Installing 3D Vision driver", Run3DVInstaller),
                 ("Fixing NVidia Control Panel stalls", FixControlPanelStalls),
                 ("Setting up 3D Vision parameters", Setup3DVParams),
+                ("Disabling G-SYNC", DisableGSync),
                 ("Enabling 3D", Enable3D),
             };
 
@@ -514,6 +517,54 @@ namespace Install3DV
 
             // Change from default Discover red/blue 3D.
             nvidiaRoot.SetValue("StereoViewerType", 1, RegistryValueKind.DWord);
+        }
+
+        // G-SYNC and 3D Vision are mutually exclusive on G-SYNC + 3D Vision displays.
+        // On recent drivers (e.g. 610.x), nvstlink /enable alone can leave hardware G-SYNC
+        // active even when the Control Panel checkbox appears unchecked, so explicitly
+        // disable global VRR/G-SYNC in the NVIDIA DRS Base Profile before enabling 3D.
+        private static void DisableGSync()
+        {
+            using DriverSettingsSession session = DriverSettingsSession.CreateAndLoad();
+            DriverSettingsProfile globalProfile = session.CurrentGlobalProfile;
+
+            (KnownSettingId Id, uint Value)[] gsyncOffSettings =
+            {
+                (KnownSettingId.VRRMode, (uint)VRRMode.Disabled),
+                (KnownSettingId.VRRRequestState, (uint)VRRRequestState.Disabled),
+                (KnownSettingId.VRRFeatureIndicator, (uint)VRRFeatureIndicator.Disabled),
+                (KnownSettingId.VRRApplicationOverride, (uint)VRRApplicationOverride.FixedRefresh),
+                (KnownSettingId.VRRApplicationOverrideRequestState, (uint)VRRApplicationOverrideRequestState.FixedRefresh),
+            };
+
+            bool anyChanged = false;
+            foreach (var (id, value) in gsyncOffSettings)
+            {
+                try
+                {
+                    ProfileSetting? current = globalProfile.GetSetting(id);
+                    if (current?.CurrentValue is uint currentVal && currentVal == value)
+                        continue;
+
+                    globalProfile.SetSetting(id, value);
+                    anyChanged = true;
+                }
+                catch (Exception ex)
+                {
+                    // Non-fatal: older drivers or non-G-SYNC GPUs may not expose every VRR setting.
+                    Log("Skipping DRS setting {0}: {1}", id, ex.Message);
+                }
+            }
+
+            if (anyChanged)
+            {
+                session.Save();
+                Log("Disabled G-SYNC in NVIDIA global driver profile.");
+            }
+            else
+            {
+                Log("G-SYNC is already disabled in NVIDIA global driver profile.");
+            }
         }
 
         private static void Enable3D()
